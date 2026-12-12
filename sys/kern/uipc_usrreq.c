@@ -1465,8 +1465,9 @@ uipc_soreceive_stream_or_seqpacket(struct socket *so, struct sockaddr **psa,
 restart:
 	SOCK_RECVBUF_LOCK(so);
 	UIPC_STREAM_SBCHECK(sb);
-	while (sb->sb_acc < sb->sb_lowat &&
-	    (sb->sb_acc < uio->uio_resid || sb->sb_acc == 0) &&
+	/* SOCK_SEQPACKET reads return at most one record, ignore sb_lowat. */
+	while ((sb->sb_acc == 0 || (so->so_type == SOCK_STREAM &&
+	    sb->sb_acc < sb->sb_lowat && sb->sb_acc < uio->uio_resid)) &&
 	    (sb->sb_ctl == 0 || controlp == NULL)) {
 		if (so->so_error) {
 			error = so->so_error;
