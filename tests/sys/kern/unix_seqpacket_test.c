@@ -1378,6 +1378,27 @@ ATF_TC_BODY(peek_race, tc)
 	close(sv[1]);
 }
 
+/* A record shorter than SO_RCVLOWAT is received without waiting for more. */
+ATF_TC_WITHOUT_HEAD(rcvlowat_short_record);
+ATF_TC_BODY(rcvlowat_short_record, tc)
+{
+	char buf[100];
+	int sv[2];
+
+	do_socketpair(sv);
+	ATF_REQUIRE_EQ(0, setsockopt(sv[1], SOL_SOCKET, SO_RCVLOWAT,
+	    &(int){ sizeof(buf) }, sizeof(int)));
+	ATF_REQUIRE_EQ(0, setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO,
+	    &(struct timeval){ .tv_sec = 5 }, sizeof(struct timeval)));
+	ATF_REQUIRE_INTEQ(10, send(sv[0], "0123456789", 10, MSG_EOR));
+	ATF_REQUIRE_INTEQ(20, send(sv[0], "01234567890123456789", 20,
+	    MSG_EOR));
+	ATF_REQUIRE_INTEQ(10, recv(sv[1], buf, sizeof(buf), 0));
+	ATF_REQUIRE_INTEQ(20, recv(sv[1], buf, sizeof(buf), 0));
+	close(sv[0]);
+	close(sv[1]);
+}
+
 /*
  * Main.
  */
@@ -1427,6 +1448,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pipe_simulator_8k_128k);
 	ATF_TP_ADD_TC(tp, pipe_simulator_128k_8k);
 	ATF_TP_ADD_TC(tp, pipe_simulator_128k_128k);
+	ATF_TP_ADD_TC(tp, rcvlowat_short_record);
 
 	/* Threaded I/O tests with blocking sockets */
 	ATF_TP_ADD_TC(tp, pipe_8k_8k);
