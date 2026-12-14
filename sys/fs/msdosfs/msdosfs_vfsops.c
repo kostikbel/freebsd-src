@@ -114,6 +114,7 @@ struct iconv_functions *msdosfs_iconv;
 
 static int	update_mp(struct mount *mp, struct thread *td);
 static int	mountmsdosfs(struct vnode *devvp, struct mount *mp);
+static int	msdosfs_reload(struct mount *mp);
 static void	msdosfs_remount_ro(void *arg, int pending);
 static vfs_fhtovp_t	msdosfs_fhtovp;
 static vfs_mount_t	msdosfs_mount;
@@ -287,9 +288,12 @@ msdosfs_mount(struct mount *mp)
 				return (error);
 			}
 
-			/* Downgrade the device from rw to ro. */
+			/*
+			 * Downgrade the device from rw to ro.  As for the
+			 * initial ro mount, other writers are not excluded.
+			 */
 			g_topology_lock();
-			error = g_access(pmp->pm_cp, 0, -1, 0);
+			error = g_access(pmp->pm_cp, 0, -1, -1);
 			g_topology_unlock();
 			if (error) {
 				vfs_write_resume(mp, 0);
@@ -324,21 +328,29 @@ msdosfs_mount(struct mount *mp)
 				return (error);
 			}
 			VOP_UNLOCK(odevvp);
+
+			/*
+			 * Request exclusive write access, then re-read the
+			 * volume which other writers could have changed.
+			 */
 			g_topology_lock();
-			error = g_access(pmp->pm_cp, 0, 1, 0);
+			error = g_access(pmp->pm_cp, 0, 1, 1);
 			g_topology_unlock();
 			if (error)
 				return (error);
+			error = msdosfs_reload(mp);
 
 			/* Now that the volume is modifiable, mark it dirty. */
-			error = markvoldirty_upgrade(pmp, true, true);
+			if (error == 0)
+				error = markvoldirty_upgrade(pmp, true, true);
 			if (error) {
 				/*
-				 * If dirtying the superblock failed, drop GEOM
-				 * 'w' refs (we're still RO).
+				 * If reloading or dirtying the superblock
+				 * failed, drop GEOM 'w' and 'e' refs (we're
+				 * still RO).
 				 */
 				g_topology_lock();
-				(void)g_access(pmp->pm_cp, 0, -1, 0);
+				(void)g_access(pmp->pm_cp, 0, -1, -1);
 				g_topology_unlock();
 
 				return (error);
@@ -508,6 +520,63 @@ rootdir_free(struct msdosfsmount* pmp)
 		dirclu += readsize / DEV_BSIZE;
 	}
 	return (ffree);
+}
+
+/*
+ * A ro mount does not exclude other writers of the device.  Re-read the
+ * in-core state that they could have made stale.
+ */
+static int
+msdosfs_reload(struct mount *mp)
+{
+	struct msdosfsmount *pmp;
+	struct vnode *devvp, *mvp, *vp;
+	int error, rootdirfree;
+
+	pmp = VFSTOMSDOSFS(mp);
+	devvp = pmp->pm_devvp;
+	vn_lock(devvp, LK_EXCLUSIVE | LK_RETRY);
+	error = vinvalbuf(devvp, V_ALLOWCLEAN, 0, 0);
+	VOP_UNLOCK(devvp);
+	if (error != 0)
+		return (error);
+
+	MSDOSFS_LOCK_MP(pmp);
+	error = fillinusemap(pmp);
+	MSDOSFS_UNLOCK_MP(pmp);
+	if (error != 0)
+		return (error);
+	if (!FAT32(pmp)) {
+		rootdirfree = rootdir_free(pmp);
+		if (rootdirfree < 0)
+			return (EIO);
+		pmp->pm_rootdirfree = rootdirfree;
+	}
+
+loop:
+	MNT_VNODE_FOREACH_ALL(vp, mp, mvp) {
+		if (vget(vp, LK_EXCLUSIVE | LK_INTERLOCK) != 0) {
+			MNT_VNODE_FOREACH_ALL_ABORT(mp, mvp);
+			goto loop;
+		}
+		error = vinvalbuf(vp, 0, 0, 0);
+		if (error == 0) {
+			error = dereload(VTODE(vp));
+			if (error == ENOENT) {
+				/* The entry is gone, reclaim the vnode. */
+				VTODE(vp)->de_Name[0] = SLOT_DELETED;
+				vgone(vp);
+				error = 0;
+			}
+		}
+		vput(vp);
+		if (error != 0) {
+			MNT_VNODE_FOREACH_ALL_ABORT(mp, mvp);
+			return (error);
+		}
+	}
+	cache_purgevfs(mp);
+	return (0);
 }
 
 static int
