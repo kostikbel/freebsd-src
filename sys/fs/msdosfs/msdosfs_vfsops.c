@@ -276,9 +276,11 @@ msdosfs_mount(struct mount *mp)
 
 			/*
 			 * Now the volume is clean.  Mark it so while the
-			 * device is still rw.
+			 * device is still rw.  After an integrity error, it
+			 * is not, and stays marked dirty for fsck.
 			 */
-			error = markvoldirty(pmp, 0);
+			if ((pmp->pm_flags & MSDOSFS_ERR_RO) == 0)
+				error = markvoldirty(pmp, 0);
 			if (error != 0) {
 				vfs_write_resume(mp, 0);
 				(void)markvoldirty(pmp, 1);
